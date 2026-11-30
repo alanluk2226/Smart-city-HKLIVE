@@ -133,6 +133,14 @@ export function detectCropsFor(cameraKey?: string): DetectCrop[] {
 export const MIN_SAMPLE_VEHICLES = 8;
 /** Drawn vehicles that fill a typical tunnel approach. Density saturates here. */
 const QUEUE_VEHICLE_COUNT = 12;
+/** A junction can show about this many cars without being a queue. */
+const LIGHT_TRAFFIC_COUNT = 10;
+/** Packed vehicles needed before the first still can read as a full jam. */
+const PACKED_QUEUE_COUNT = 22;
+/** Nearest-neighbour gap, in 160×90 sample pixels, that still looks bumper-to-bumper. */
+const PACKED_GAP_PX = 8;
+/** Gap at which the same cars are clearly separate traffic, not a queue. */
+const SPARSE_GAP_PX = 32;
 /** Matched boxes required before movement can call the scene flowing. */
 const MIN_TRACKED_FOR_MOTION = 3;
 
@@ -1118,7 +1126,8 @@ function boxSummary(cause: JamCause, count: number, lowSample: boolean) {
 
 /**
  * First look from the vehicles in this still. Movement is unknown until the
- * next snapshot, so the score follows how full the road looks.
+ * next snapshot. A handful of cars spread across a junction stays low.
+ * The percentage climbs when many vehicles sit close together.
  */
 export function estimateCurrentVehicles(
   boxes: VehicleBox[],
@@ -1127,14 +1136,10 @@ export function estimateCurrentVehicles(
 ): CongestionEstimate {
   const count = boxes.length;
   const lowSample = count > 0 && count < MIN_SAMPLE_VEHICLES;
-  const density = clamp(count / QUEUE_VEHICLE_COUNT, 0, 1);
-  let probability = count === 0 ? 0.08 : roundProb(0.1 + 0.72 * density);
-  if (lowSample) {
-    const trust = count / MIN_SAMPLE_VEHICLES;
-    probability = roundProb(probability * trust + 0.28 * (1 - trust));
-  }
+  const gapPx = meanNearestGapPx(boxes);
+  const probability = firstLookProbability(count, gapPx);
   const aligned =
-    count >= 4 &&
+    count >= LIGHT_TRAFFIC_COUNT &&
     queueShape(
       boxes.map((box) => ({
         cx: (box.x + box.w / 2) * 160,
@@ -1148,11 +1153,13 @@ export function estimateCurrentVehicles(
   const summary =
     count === 0
       ? "呢張快拍未見車輛，暫時似暢通。下一張會再對比。"
-      : count >= MIN_SAMPLE_VEHICLES && aligned
+      : probability >= 0.55 && aligned
         ? "依呢張快拍，車輛排成一條龍，睇落似塞。下一張會再對比係咪停低。"
-        : count >= MIN_SAMPLE_VEHICLES
+        : probability >= 0.4
           ? "依呢張快拍車輛幾多，睇落有機會塞。下一張會再對比。"
-          : "依呢張快拍車輛唔多，暫時未似塞車。下一張會再對比。偵測樣本少，估算僅供參考。";
+          : lowSample
+            ? "依呢張快拍車輛唔多，暫時未似塞車。下一張會再對比。偵測樣本少，估算僅供參考。"
+            : "依呢張快拍車輛散開，暫時未似塞車。下一張會再對比。";
   return {
     status: "ready",
     level: count === 0 ? "clear" : levelFrom(probability, "unknown"),
@@ -1174,6 +1181,33 @@ export function estimateCurrentVehicles(
       engine,
     },
   };
+}
+
+function meanNearestGapPx(boxes: VehicleBox[]) {
+  if (boxes.length < 2) return SPARSE_GAP_PX;
+  const points = boxes.map((box) => ({
+    x: (box.x + box.w / 2) * 160,
+    y: (box.y + box.h / 2) * 90,
+  }));
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    let nearest = SPARSE_GAP_PX;
+    for (let j = 0; j < points.length; j++) {
+      if (i === j) continue;
+      const dist = Math.hypot(points[i].x - points[j].x, points[i].y - points[j].y);
+      if (dist < nearest) nearest = dist;
+    }
+    sum += nearest;
+  }
+  return sum / points.length;
+}
+
+function firstLookProbability(count: number, gapPx: number) {
+  if (count === 0) return 0.08;
+  const countScore = clamp(count / PACKED_QUEUE_COUNT, 0, 1);
+  const packed = 1 - clamp((gapPx - PACKED_GAP_PX) / (SPARSE_GAP_PX - PACKED_GAP_PX), 0, 1);
+  const fullness = packed >= 0.6 ? countScore : countScore * (0.28 + 0.4 * packed);
+  return roundProb(0.08 + 0.82 * fullness);
 }
 
 /** Jam score from detector boxes. A high IoU means the same vehicle is still there. */
